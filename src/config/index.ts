@@ -69,6 +69,12 @@ const config = {
         // WordPress (HMAC-SHA256)
         wordpressSecret: process.env.WP_WEBHOOK_SECRET || '',
     },
+    odooApi: {
+        sharedSecret: process.env.ODOO_API_SHARED_SECRET || '',
+        webhookUrl: process.env.ODOO_WEBHOOK_URL || '',
+        pingUrl: process.env.ODOO_PING_URL || '',
+        timestampToleranceSec: Number(process.env.ODOO_API_TIMESTAMP_TOLERANCE_SEC ?? 300),
+    },
     s3: {
         endpoint: process.env.S3_ENDPOINT || '',
         region: process.env.S3_REGION || 'eu-central-1',
@@ -82,6 +88,7 @@ const config = {
         redirectUri: process.env.GOOGLE_REDIRECT_URI || 'http://localhost:4000/api/v1/auth/google/callback',
     },
     logLevel: process.env.LOG_LEVEL || 'info',
+    customerAppUrl: (process.env.CUSTOMER_APP_URL || 'http://localhost:3000').replace(/\/$/, ''),
 };
 
 export default config;

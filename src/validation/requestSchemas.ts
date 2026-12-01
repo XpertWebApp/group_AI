@@ -386,10 +386,14 @@ export const UpdateProposalServiceSchema = z.object({
     includedInTotal: z.boolean().optional(),
 });
 
-// ── Toggle Hotel Inclusion in Proposal Total ───────────────────────────────
+// ── Toggle Hotel Inclusion / Hold-on-send flag ────────────────────────────
 export const ToggleProposalHotelSchema = z.object({
-    includedInTotal: z.boolean(),
-});
+    includedInTotal: z.boolean().optional(),
+    holdOnSend: z.boolean().optional(),
+}).refine(
+    (d) => d.includedInTotal !== undefined || d.holdOnSend !== undefined,
+    { message: 'Provide includedInTotal or holdOnSend' },
+);
 
 // ── Preview PDF ──────────────────────────────────────────────────────────
 export const PreviewPdfSchema = z.object({

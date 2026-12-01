@@ -25,7 +25,7 @@ import logger from '../utils/logger';
 // (PUT /settings/general busts this immediately via bustMarkupCache()).
 
 const MARKUP_CACHE_TTL_MS = 30_000;
-const LEGACY_FALLBACK_PERCENT = 18;
+const LEGACY_FALLBACK_PERCENT = 15;
 let markupCache: { value: number; loadedAt: number } | null = null;
 
 /**
@@ -47,7 +47,7 @@ async function resolveDefaultMarkupPercent(): Promise<number> {
         markupCache = { value, loadedAt: now };
         return value;
     } catch (err) {
-        logger.warn({ err }, 'Failed to read defaultMarkupPercentage from settings — using legacy 18%');
+        logger.warn({ err }, 'Failed to read defaultMarkupPercentage from settings — using fallback 15%');
         return LEGACY_FALLBACK_PERCENT;
     }
 }

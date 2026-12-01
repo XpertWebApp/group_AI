@@ -1,4 +1,7 @@
+import { PrismaClient, ProposalStatus } from '@prisma/client';
 import proposalRepository from '../repositories/proposal.repository';
+
+const prisma = new PrismaClient();
 import notificationService, { resolveStaffNotificationEmail } from './notification.service';
 import optionSelectionService from './optionSelection.service';
 import groupReviewService from './groupReview.service';
@@ -7,7 +10,7 @@ import requestRepository from '../repositories/request.repository';
 import requestsService from './requests.service';
 import settingsService from './settings.service';
 import { logAuditEvent } from '../utils/audit';
-import { ProposalStatus } from '@prisma/client';
+// ProposalStatus imported above with PrismaClient
 import { countTotalRooms } from '../utils/roomUtils';
 import logger from '../utils/logger';
 import storageService from './storage.service';
@@ -17,6 +20,7 @@ import { translateBatch } from './translation.service';
 import { resolveHotelImagesForPdf } from '../utils/hotelImageForPdf';
 import { resolveHotelEnrichmentForPdf, type PdfLanguageCode } from '../utils/hotelEnrichmentForPdf';
 import { resolveHotelEnrichmentForFe } from '../utils/hotelEnrichmentForFe';
+import { holdHotelsOnSend, HoldResult } from './holdOnSend.service';
 
 // Proposals are editable in `draft` (staff is still building it) AND in
 // `pending_admin_approval` (waiting for admin sign-off — staff can still adjust
@@ -247,6 +251,8 @@ export class ProposalService {
                 description: enrichment.description,
                 facilities: enrichment.facilities,
                 effectiveCancelDeadline,
+                optionEndsAt: h.holdGroup?.optionEndsAt?.toISOString() ?? null,
+                holdGroup: undefined,
             };
         });
 
@@ -628,6 +634,51 @@ export class ProposalService {
         return result;
     }
 
+    async setHoldOnSend(
+        proposalId: string,
+        hotelId: string,
+        holdOnSend: boolean,
+        userId?: string,
+        ip?: string,
+    ) {
+        const existing = await proposalRepository.findById(proposalId);
+        if (!existing) throw { status: 404, message: 'Proposal not found', code: 'NOT_FOUND' };
+        assertModifiable(existing);
+        assertNotLocked(existing, userId);
+
+        const hotel = existing.hotels.find((h: any) => h.id === hotelId && !h.deletedAt);
+        if (!hotel) throw { status: 404, message: 'Hotel not found on this proposal', code: 'NOT_FOUND' };
+
+        if (holdOnSend && hotel.freeCancellation === false) {
+            throw { status: 422, message: 'Cannot hold a non-refundable rate (R4)', code: 'NON_REFUNDABLE' };
+        }
+
+        if (holdOnSend) {
+            const currentHeldCount = existing.hotels.filter(
+                (h: any) => h.holdOnSend && h.id !== hotelId && !h.deletedAt,
+            ).length;
+            if (currentHeldCount >= 2) {
+                throw { status: 422, message: 'Only up to 2 hotels can be held per offer (R3)', code: 'MAX_HOLD_REACHED' };
+            }
+        }
+
+        const updatedHotel = await prisma.proposalHotel.update({
+            where: { id: hotelId },
+            data: { holdOnSend },
+        });
+
+        await logAuditEvent({
+            userId,
+            action: 'set_hold_on_send',
+            entity: 'proposal_hotel',
+            entityId: hotelId,
+            details: { proposalId, holdOnSend },
+            ipAddress: ip,
+        });
+
+        return { hotel: updatedHotel };
+    }
+
     async addServiceToProposal(id: string, serviceData: any, userId?: string, ip?: string) {
         const existing = await proposalRepository.findById(id);
         if (!existing) throw { status: 404, message: 'Proposal not found', code: 'NOT_FOUND' };
@@ -936,6 +987,41 @@ export class ProposalService {
             logger.error({ err, proposalId: id }, 'sendProposal: could not issue selection token');
         }
 
+        // ── Phase 2: Hold hotels marked holdOnSend (P1) ────────────
+        // Place holds BEFORE the email goes out. If a price check fails
+        // (R16: current price > offer price), the entire send is blocked
+        // so the customer never receives a stale offer.
+        let holdResults: HoldResult[] = [];
+        try {
+            holdResults = await holdHotelsOnSend(id, userId);
+            if (holdResults.length > 0) {
+                logger.info(
+                    { proposalId: id, holdResults: holdResults.map(r => ({ hotel: r.hotelCode, ok: r.success })) },
+                    'Hold results for offer send',
+                );
+            }
+        } catch (err: any) {
+            // GroupBookingError with PRICE_DRIFT_EXCEEDED means R16 triggered —
+            // block the send entirely.
+            if (err.code === 'PRICE_DRIFT_EXCEEDED') {
+                await logAuditEvent({
+                    userId,
+                    action: 'send_proposal_blocked',
+                    entity: 'proposal',
+                    entityId: id,
+                    details: { reason: 'HOLD_PRICE_DRIFT', error: err.message },
+                    ipAddress: ip,
+                });
+                throw {
+                    status: 409,
+                    message: `Hold blocked: ${err.message}`,
+                    code: 'HOLD_PRICE_DRIFT',
+                };
+            }
+            // Other hold errors are non-fatal — log and continue sending
+            logger.error({ err, proposalId: id }, 'Hold on send failed (non-fatal)');
+        }
+
         // notification.sendOfferPdfToAgent does NOT throw for normal failures — it returns
         // a discriminated union (EmailSendResult). Inspect ok/failure to decide what to do.
         const sendResult = await notificationService.sendOfferPdfToAgent({
@@ -1075,6 +1161,7 @@ export class ProposalService {
                 pdfUrl: offerRow.pdfUrl,
                 sentAt: offerRow.sentAt,
             } : null,
+            holds: holdResults.length > 0 ? holdResults : undefined,
         };
     }
 

@@ -11,6 +11,7 @@ import nationalitiesRoutes from './nationalities.routes';
 import dashboardRoutes from './dashboard.routes';
 import settingsRoutes from './settings.routes';
 import odooRoutes from './odoo.routes';
+import odooApiRoutes from './odooApi.routes';
 import bookingsRoutes from './bookings.routes';
 import bookingGroupsRoutes from './bookingGroups.routes';
 
@@ -31,6 +32,7 @@ router.use('/hotels', hotelsRoutes);
 router.use('/destinations', destinationsRoutes);
 router.use('/nationalities', nationalitiesRoutes);
 router.use('/odoo', odooRoutes);
+router.use('/odoo-api', odooApiRoutes);
 router.use('/bookings', bookingsRoutes);
 router.use('/booking-groups', bookingGroupsRoutes);
 

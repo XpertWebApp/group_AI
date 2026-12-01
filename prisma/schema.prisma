@@ -365,6 +365,10 @@ model BookingRequest {
   /// populated before the offer can be sent (see proposals.service).
   /// Pre-cutover rows are grandfathered (the gate checks createdAt).
   odooContactId          Int?                       @map("odoo_contact_id")
+  /// Odoo Sales Offer ID and number — sent by Odoo on createRequest (Q6),
+  /// echoed back on every outgoing webhook event so Odoo can link them.
+  odooSalesOfferId       Int?                       @map("odoo_sales_offer_id")
+  odooSalesOfferNumber   String?                    @map("odoo_sales_offer_number") @db.VarChar(64)
   attachments            BookingRequestAttachment[]
   proposals              Proposal[]
   bookings               Booking[]
@@ -605,6 +609,16 @@ model ProposalHotel {
   deletedAt            DateTime? @map("deleted_at")
   optionDetailsFetched Boolean   @default(false) @map("option_details_fetched")
   includedInTotal      Boolean   @default(true) @map("included_in_total")
+
+  // ── Phase 2: hold on send ────────────────────────────────────────────────
+  /// Staff ticks this to hold the hotel when the offer is sent (P1).
+  /// Up to 2 hotels per proposal may be ticked (R3, enforced at app layer).
+  holdOnSend  Boolean       @default(false) @map("hold_on_send")
+  /// Links to the BookingGroup created when the hold was placed.
+  /// NULL until the offer is sent and the hold succeeds.
+  holdGroupId String?       @map("hold_group_id") @db.Uuid
+  holdGroup   BookingGroup? @relation("ProposalHotelHoldGroup", fields: [holdGroupId], references: [id], onDelete: SetNull)
+
   proposal             Proposal  @relation(fields: [proposalId], references: [id])
 
   @@index([proposalId])
@@ -612,6 +626,7 @@ model ProposalHotel {
   @@index([tid])
   @@index([optionDetailsId])
   @@index([proposalId, deletedAt])
+  @@index([holdGroupId])
   @@unique([proposalId, hotelRef], map: "proposal_hotels_proposal_id_hotel_ref_key")
   @@map("proposal_hotels")
   @@schema("app")
@@ -746,6 +761,7 @@ enum SettingCategory {
   email
   company
   policies
+  odoo_integration
 
   @@schema("app")
 }
@@ -992,12 +1008,42 @@ model BookingGroup {
   createdAt   DateTime  @default(now()) @map("created_at")
   updatedAt   DateTime? @updatedAt @map("updated_at")
 
-  bookings Booking[]
+  // ── Phase 2: hold / option lifecycle ─────────────────────────────────────
+
+  /// Distinguishes why this group was created.
+  ///   option_hold         — refundable rate held when offer sent (P1)
+  ///   confirmed_booking   — directly confirmed booking (P3)
+  ///   non_refundable      — non-refundable rate booked on Odoo request (P5)
+  /// NULL for Phase 1 bookings (pre-Phase 2 rows).
+  holdType String? @map("hold_type") @db.VarChar(30)
+
+  /// When the option period ends. Calculated as the earlier of:
+  /// (a) hold date + default option days (setting, default 10), or
+  /// (b) earliest supplier deadline minus 48 h (R5).
+  /// NULL when this group is not an option_hold.
+  optionEndsAt DateTime? @map("option_ends_at") @db.Timestamptz(6)
+
+  /// Earliest free-cancellation deadline among all sub-bookings. The option
+  /// period must end at least 48 h + 1 working day before this (R5).
+  supplierDeadline DateTime? @map("supplier_deadline") @db.Timestamptz(6)
+
+  /// When the customer selected this hotel via the selection link (P2).
+  selectedAt DateTime? @map("selected_at") @db.Timestamptz(6)
+
+  /// When held options were released (auto-expiry or Odoo request).
+  releasedAt DateTime? @map("released_at") @db.Timestamptz(6)
+
+  /// Odoo's own reference for the originating request (echoed back in webhooks).
+  externalRequestId String? @map("external_request_id") @db.VarChar(255)
+
+  bookings      Booking[]
+  proposalHolds ProposalHotel[] @relation("ProposalHotelHoldGroup")
 
   @@index([requestId])
   @@index([proposalId])
   @@index([status])
   @@index([createdAt])
+  @@index([optionEndsAt])
   @@map("booking_groups")
   @@schema("app")
 }
@@ -1017,6 +1063,14 @@ enum BookingGroupStatus {
   failed
   /// Every confirmed slice has been cancelled.
   cancelled
+
+  // ── Phase 2 additions ────────────────────────────────────────────────────
+  /// Options placed via BookV2, waiting for customer selection or Odoo confirm.
+  held
+  /// Customer selected this hotel; waiting for Odoo to send confirm/release.
+  selected
+  /// Options released — either option period expired or Odoo requested release.
+  released
 
   @@schema("app")
 }
@@ -1241,5 +1295,53 @@ enum BookingFlowStatus {
   /// BookV2 failed, or a dispatched booking could not be recovered.
   failed
 
+  @@schema("app")
+}
+
+// ── Phase 2: Odoo API integration models ────────────────────────────────────
+
+/// Tracks idempotency keys for Odoo → GroupHub API calls so safe retries are
+/// possible. If Odoo sends the same X-Idempotency-Key twice, the second call
+/// returns the stored response without re-executing.
+model IdempotencyRecord {
+  id             String   @id @default(uuid()) @db.Uuid
+  idempotencyKey String   @unique @map("idempotency_key") @db.VarChar(255)
+  endpoint       String   @db.VarChar(255)
+  statusCode     Int      @map("status_code")
+  responseBody   Json     @map("response_body")
+  createdAt      DateTime @default(now()) @map("created_at")
+  /// Auto-expire after 24 h so the table does not grow unbounded.
+  expiresAt      DateTime @map("expires_at")
+
+  @@index([idempotencyKey])
+  @@index([expiresAt])
+  @@map("idempotency_records")
+  @@schema("app")
+}
+
+/// Delivery log for outbound webhooks sent to Odoo. Used for retry on failure
+/// and audit. GroupHub retries failed deliveries with exponential backoff up
+/// to 3 attempts before alerting staff.
+model OdooWebhookLog {
+  id             String    @id @default(uuid()) @db.Uuid
+  event          String    @db.VarChar(50)
+  groupRef       String?   @map("group_ref") @db.VarChar(64)
+  requestRef     Int?      @map("request_ref")
+  payload        Json
+  /// HTTP status returned by Odoo (null if network error).
+  responseStatus Int?      @map("response_status")
+  responseBody   String?   @map("response_body") @db.Text
+  attempts       Int       @default(1)
+  lastAttemptAt  DateTime  @default(now()) @map("last_attempt_at")
+  /// 'pending' | 'delivered' | 'failed' | 'retrying'
+  deliveryStatus String    @default("pending") @map("delivery_status") @db.VarChar(20)
+  lastError      String?   @map("last_error")
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  @@index([event])
+  @@index([groupRef])
+  @@index([deliveryStatus])
+  @@index([createdAt])
+  @@map("odoo_webhook_logs")
   @@schema("app")
 }

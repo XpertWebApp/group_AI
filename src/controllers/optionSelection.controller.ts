@@ -65,12 +65,22 @@ function toCustomerOption(hotel: {
     freeCancellation: boolean | null;
     cancelDeadline: Date | null;
     cancelDeadlineOverride: Date | null;
+    holdGroupId?: string | null;
+    holdGroup?: { optionEndsAt: Date | null; status: string } | null;
 }) {
     const deadline = hotel.cancelDeadlineOverride ?? hotel.cancelDeadline;
     // Absent means unknown, and an unknown cancellation policy is presented as
     // non-refundable — the same reading the service applies when deciding
     // whether explicit acceptance is required.
     const nonRefundable = hotel.freeCancellation !== true;
+
+    // A hotel has an active hold when holdGroupId is set and the group is in
+    // held or selected status (not failed or released).
+    const isHeld = !!(
+        hotel.holdGroupId &&
+        hotel.holdGroup &&
+        ['held', 'selected'].includes(hotel.holdGroup.status)
+    );
 
     return {
         hotelCode: hotel.hotelCode,
@@ -82,6 +92,10 @@ function toCustomerOption(hotel: {
         totalPrice: Number(hotel.totalPrice),
         currency: hotel.currency,
         nonRefundable,
+        // Hold-on-option fields (P1 / R3): isHeld = price is fixed; optionEndsAt = when it expires.
+        // Non-held hotels show the "No option possible" copy on the selection page.
+        isHeld,
+        optionEndsAt: isHeld ? (hotel.holdGroup!.optionEndsAt?.toISOString() ?? null) : null,
         cancellationDeadline: deadline ? deadline.toISOString() : null,
         cancellationPolicy: nonRefundable
             ? 'Non-refundable. This booking cannot be cancelled or amended without charge.'

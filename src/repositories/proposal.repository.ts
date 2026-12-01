@@ -66,7 +66,11 @@ export class ProposalRepository {
             where: { id },
             include: {
                 bookingRequest: true,
-                hotels: { where: { deletedAt: null }, orderBy: { createdAt: 'asc' } },
+                hotels: {
+                    where: { deletedAt: null },
+                    orderBy: { createdAt: 'asc' },
+                    include: { holdGroup: { select: { optionEndsAt: true } } },
+                },
                 services: { orderBy: { createdAt: 'asc' } },
             },
         });

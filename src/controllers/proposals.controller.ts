@@ -173,13 +173,15 @@ export class ProposalsController {
             const body = (req as any).validated?.body ?? req.body;
             const userId = (req as any).user?.id;
             const ip = req.ip;
-            const result = await proposalsService.toggleHotelIncluded(
-                req.params['id'] as string,
-                req.params['hotelId'] as string,
-                body.includedInTotal,
-                userId,
-                ip,
-            );
+            const proposalId = req.params['id'] as string;
+            const hotelId = req.params['hotelId'] as string;
+
+            if (body.holdOnSend !== undefined) {
+                const result = await proposalsService.setHoldOnSend(proposalId, hotelId, body.holdOnSend, userId, ip);
+                return sendResponse(res, 200, result, 'Hold-on-send updated');
+            }
+
+            const result = await proposalsService.toggleHotelIncluded(proposalId, hotelId, body.includedInTotal, userId, ip);
             return sendResponse(res, 200, result, 'Hotel inclusion updated');
         } catch (error) {
             next(error);

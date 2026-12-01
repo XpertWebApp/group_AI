@@ -2,6 +2,10 @@ import crypto from 'crypto';
 
 import { PrismaClient, ProposalStatus } from '@prisma/client';
 import logger from '../utils/logger';
+import { sendWebhook } from './odooWebhook.service';
+import wbeBookingService from './wbeBooking.service';
+import { holdSingleHotelForSelection } from './holdOnSend.service';
+import notificationRepository from '../repositories/notification.repository';
 
 const prisma = new PrismaClient();
 
@@ -195,6 +199,12 @@ export class OptionSelectionService {
             lockedUntil,
         });
 
+        // ── Phase 2: post-selection hold management ─────────────────
+        // Fire-and-forget so the customer's response isn't delayed.
+        this.handlePostSelection(proposal, hotel, selection).catch((err) =>
+            logger.error({ err, selectionId: selection.id }, 'Post-selection hold management failed'),
+        );
+
         return selection;
     }
 
@@ -234,7 +244,14 @@ export class OptionSelectionService {
     async findByToken(token: string) {
         const proposal = await prisma.proposal.findUnique({
             where: { selectionToken: token },
-            include: { hotels: { where: { deletedAt: null } } },
+            include: {
+                hotels: {
+                    where: { deletedAt: null },
+                    include: {
+                        holdGroup: { select: { optionEndsAt: true, status: true } },
+                    },
+                },
+            },
         });
 
         if (!proposal) {
@@ -302,6 +319,209 @@ export class OptionSelectionService {
             selectionId,
             proposalId: selection.proposalId,
         });
+    }
+
+    /**
+     * Phase 2 post-selection: notify Odoo, release the un-selected held hotel,
+     * and mark the selected hotel's group as "selected".
+     *
+     * If the selected hotel was NOT held at send time (R17), we attempt to
+     * hold it now at the current price.
+     */
+    private async handlePostSelection(
+        proposal: any,
+        selectedHotel: any,
+        selection: any,
+    ) {
+        const request = proposal.bookingRequest;
+
+        // 1. Find all proposal hotels that have an active hold
+        const heldHotels = (proposal.hotels ?? []).filter(
+            (h: any) => h.holdGroupId && !h.deletedAt,
+        );
+
+        const selectedHold = heldHotels.find(
+            (h: any) => h.hotelCode === selectedHotel.hotelCode,
+        );
+        const otherHolds = heldHotels.filter(
+            (h: any) => h.hotelCode !== selectedHotel.hotelCode,
+        );
+
+        // 2. Release the OTHER held hotel(s)
+        for (const other of otherHolds) {
+            try {
+                const group = await prisma.bookingGroup.findUnique({
+                    where: { id: other.holdGroupId },
+                    include: { bookings: true },
+                });
+                if (!group || group.status === 'released' || group.status === 'cancelled') continue;
+
+                const active = group.bookings.filter(
+                    (b) => b.status === 'booked' || b.status === 'prebooked',
+                );
+                for (const booking of active) {
+                    try {
+                        await wbeBookingService.cancel(booking.id);
+                    } catch (err: any) {
+                        logger.error({ err, bookingId: booking.id },
+                            'Failed to cancel sub-booking during other-hotel release');
+                    }
+                }
+
+                await prisma.bookingGroup.update({
+                    where: { id: group.id },
+                    data: { status: 'released', releasedAt: new Date() },
+                });
+
+                sendWebhook({
+                    event: 'option.released',
+                    timestamp: new Date().toISOString(),
+                    groupRef: group.groupReference,
+                    requestRef: request?.referenceNumber ?? undefined,
+                    salesOfferId: request?.odooSalesOfferId ?? null,
+                    salesOfferNumber: request?.odooSalesOfferNumber ?? null,
+                    externalRequestId: group.externalRequestId,
+                    reason: 'other_option_selected',
+                    selectedHotelCode: selectedHotel.hotelCode,
+                }).catch(() => {});
+
+                logger.info({
+                    msg: 'Released hold on un-selected hotel',
+                    groupRef: group.groupReference,
+                    hotelCode: other.hotelCode,
+                });
+            } catch (err: any) {
+                logger.error({ err, holdGroupId: other.holdGroupId },
+                    'Failed to release other held hotel');
+            }
+        }
+
+        // 3. Mark the selected hotel's group as "selected"
+        if (selectedHold?.holdGroupId) {
+            try {
+                await prisma.bookingGroup.update({
+                    where: { id: selectedHold.holdGroupId },
+                    data: { status: 'selected', selectedAt: new Date() },
+                });
+            } catch (err: any) {
+                logger.error({ err, holdGroupId: selectedHold.holdGroupId },
+                    'Failed to update selected hold group status');
+            }
+        }
+
+        // 4. R17: If selected hotel was NOT held, try to hold at current price now.
+        // The selection still goes to Odoo regardless of the hold outcome.
+        // On failure, staff are alerted immediately.
+        let r17Hold: { success: boolean; groupRef: string | null; groupId: string | null; optionEnd: string | null; reason?: string } | null = null;
+
+        if (!selectedHold && request) {
+            logger.info({
+                msg: 'R17: selected hotel has no active hold — attempting hold at current price',
+                hotelCode: selectedHotel.hotelCode,
+                proposalId: proposal.id,
+            });
+
+            const holdResult = await holdSingleHotelForSelection({
+                hotel: selectedHotel,
+                request,
+                proposalId: proposal.id,
+            });
+
+            r17Hold = {
+                success: holdResult.success,
+                groupRef: holdResult.groupReference,
+                groupId: holdResult.groupId,
+                optionEnd: holdResult.optionEnd?.toISOString() ?? null,
+                reason: holdResult.reason,
+            };
+
+            if (holdResult.success && holdResult.groupId) {
+                // Link the new booking group back to the proposalHotel row
+                await prisma.proposalHotel.update({
+                    where: { id: selectedHotel.id },
+                    data: { holdGroupId: holdResult.groupId },
+                }).catch((err) => logger.error({ err }, 'Failed to link R17 hold group to proposalHotel'));
+
+                sendWebhook({
+                    event: 'hold.placed',
+                    timestamp: new Date().toISOString(),
+                    groupRef: holdResult.groupReference ?? '',
+                    requestRef: request.referenceNumber,
+                    salesOfferId: request.odooSalesOfferId ?? null,
+                    salesOfferNumber: request.odooSalesOfferNumber ?? null,
+                    externalRequestId: request.externalRequestId,
+                    hotelCode: selectedHotel.hotelCode,
+                    hotelName: selectedHotel.hotelName,
+                    context: 'on_select_r17',
+                    roomsHeld: null,
+                    optionPeriod: {
+                        startsAt: new Date().toISOString(),
+                        endsAt: holdResult.optionEnd?.toISOString() ?? null,
+                        supplierDeadline: null,
+                        expired: false,
+                    },
+                }).catch(() => {});
+
+                logger.info({
+                    msg: 'R17: hold placed successfully on selected hotel',
+                    hotelCode: selectedHotel.hotelCode,
+                    groupRef: holdResult.groupReference,
+                });
+            } else {
+                // Hold failed — still send selection to Odoo, but alert staff
+                const isPriceDrift = holdResult.reason?.includes('R16');
+
+                sendWebhook({
+                    event: isPriceDrift ? 'price.alert' : 'hold.failed',
+                    timestamp: new Date().toISOString(),
+                    groupRef: '',
+                    requestRef: request.referenceNumber,
+                    salesOfferId: request.odooSalesOfferId ?? null,
+                    salesOfferNumber: request.odooSalesOfferNumber ?? null,
+                    externalRequestId: request.externalRequestId,
+                    hotelCode: selectedHotel.hotelCode,
+                    hotelName: selectedHotel.hotelName,
+                    context: 'on_select_r17',
+                    reason: holdResult.reason,
+                }).catch(() => {});
+
+                notificationRepository.create({
+                    type: 'hold_on_select_failed',
+                    title: `Hold failed on selection — ${selectedHotel.hotelName ?? selectedHotel.hotelCode}`,
+                    message: `Customer selected ${selectedHotel.hotelName ?? selectedHotel.hotelCode} without an active hold. Attempt to hold at current price failed: ${holdResult.reason ?? 'unknown reason'}. Selection recorded and sent to Odoo.`,
+                    entityId: proposal.id,
+                    entityType: 'proposal',
+                }).catch((err) => logger.error({ err }, 'Failed to create R17 staff notification'));
+
+                logger.warn({
+                    msg: 'R17: hold on selected hotel failed — selection sent to Odoo, staff alerted',
+                    hotelCode: selectedHotel.hotelCode,
+                    reason: holdResult.reason,
+                });
+            }
+        }
+
+        // 5. Send option.selected webhook to Odoo (always fires, R17 result included)
+        const selectedGroupRef = selectedHold?.holdGroupId
+            ? (await prisma.bookingGroup.findUnique({ where: { id: selectedHold.holdGroupId } }))?.groupReference ?? ''
+            : (r17Hold?.groupRef ?? '');
+
+        sendWebhook({
+            event: 'option.selected',
+            timestamp: new Date().toISOString(),
+            groupRef: selectedGroupRef,
+            requestRef: request?.referenceNumber,
+            salesOfferId: request?.odooSalesOfferId ?? null,
+            salesOfferNumber: request?.odooSalesOfferNumber ?? null,
+            externalRequestId: request?.externalRequestId,
+            hotelCode: selectedHotel.hotelCode,
+            hotelName: selectedHotel.hotelName,
+            selectionId: selection.id,
+            nonRefundable: selection.nonRefundable,
+            acceptedTotal: selection.acceptedTotal ? Number(selection.acceptedTotal) : null,
+            currency: selection.currency,
+            ...(r17Hold !== null && { holdOnSelect: r17Hold }),
+        }).catch((err) => logger.error({ err }, 'Failed to send option.selected webhook'));
     }
 
     /**

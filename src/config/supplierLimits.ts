@@ -64,7 +64,7 @@ export interface SupplierLimit {
 const SUPPLIER_LIMITS_FALLBACK: Record<string, SupplierLimit> = {
     'AIC (XTG)': { code: 'AIC (XTG)', name: 'AIC Travel Group', maxRooms: 9, groupsAllowed: true, priority: 'MEDIUM' },
     BMMX: { code: 'BMMX', name: 'BookMe Maldives (XTG)', maxRooms: 9, groupsAllowed: true, priority: 'MEDIUM' },
-    DDT: { code: 'DDT', name: 'Dida Travel', maxRooms: 9, groupsAllowed: true, priority: 'MEDIUM' },
+    DDT: { code: 'DDT', name: 'Dida Travel', maxRooms: 9, groupsAllowed: true, priority: 'AVOID', notes: 'Last resort only (Oliver Phase 2 Q&A)' },
     DOTW: { code: 'DOTW', name: 'DOTW', maxRooms: 9, groupsAllowed: true, priority: 'MEDIUM' },
     // Expedia: WBE lists PKG Rates + SA Rates; both use supplier code EANRP.
     EANRP: { code: 'EANRP', name: 'Expedia Group', maxRooms: 9, groupsAllowed: true, priority: 'MEDIUM' },
@@ -84,7 +84,7 @@ const SUPPLIER_LIMITS_FALLBACK: Record<string, SupplierLimit> = {
     RBSX: { code: 'RBSX', name: 'Roibos (XTG)', maxRooms: 9, groupsAllowed: true, priority: 'HIGH' },
     RMXML: { code: 'RMXML', name: 'RoomsXML', maxRooms: 7, groupsAllowed: true, priority: 'LOW', notes: 'Many problems' },
     SETT: { code: 'SETT', name: 'SETT Extranet', maxRooms: 9, groupsAllowed: true, priority: 'MEDIUM', notes: 'Internal' },
-    SMYX: { code: 'SMYX', name: 'Smyrooms (XTC)', maxRooms: 9, groupsAllowed: true, priority: 'MEDIUM' },
+    SMYX: { code: 'SMYX', name: 'Smyrooms (XTC)', maxRooms: 9, groupsAllowed: true, priority: 'AVOID', notes: 'Last resort only (Oliver Phase 2 Q&A)' },
     SNH: { code: 'SNH', name: 'Sun Hotels', maxRooms: 9, groupsAllowed: true, priority: 'MEDIUM' },
     TBX_S: { code: 'TBX_S', name: 'Mideast Travel', maxRooms: 9, groupsAllowed: true, priority: 'AVOID' },
     TLE_S: { code: 'TLE_S', name: 'TALE TRAVEL', maxRooms: 0, groupsAllowed: false, priority: 'AVOID', notes: 'Not for groups' },
