@@ -1,5 +1,8 @@
--- Phase 2: Hold lifecycle, option period, and Odoo API integration
+-- prisma-migrate-disable-transactions
+-- Phase 2: Hold lifecycle, option period, and Odoo API migration
 -- Scope: P1 (hold on send), P2 (selection), P4 (release), P8 (Odoo API)
+-- Note: transactions disabled because ALTER TYPE ... ADD VALUE cannot be used
+-- in the same transaction as a statement that references the new enum value.
 
 -- ── New enum values for BookingGroupStatus ──────────────────────────────────
 ALTER TYPE "app"."BookingGroupStatus" ADD VALUE IF NOT EXISTS 'held';
